@@ -224,3 +224,26 @@ test('closePayload cuts a long reason on a character boundary', () => {
   assert.doesNotThrow(() => new TextDecoder('utf-8', { fatal: true }).decode(p.subarray(2)));
   assert.equal(closePayload(null).length, 0);
 });
+
+test('too many tiny fragments give 1009', () => {
+  const frames = [masked(OP.TEXT, 'a', { fin: false })];
+  for (let i = 0; i < 1022; i++) frames.push(masked(OP.CONTINUATION, 'a', { fin: false }));
+  frames.push(masked(OP.CONTINUATION, 'a')); // the 1024th fragment is the last one allowed
+  const ok = run([Buffer.concat(frames)]);
+  assert.equal(ok.error, null);
+  assert.equal(ok.events[0].data.length, 1024);
+  frames.pop();
+  frames.push(masked(OP.CONTINUATION, 'a', { fin: false }), masked(OP.CONTINUATION, 'a'));
+  bad(Buffer.concat(frames), 1009);
+});
+
+test('a header alone does not allocate the payload', () => {
+  const p = new FrameParser({ onEvent: () => {}, maxMessage: 16 * 1024 * 1024 });
+  const header = Buffer.from([0x82, 0xff, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, ...KEY]); // declares 16 MiB - 1
+  p.push(header);
+  assert.equal(p.frame.length, 0xffffff);
+  assert.equal(p.frame.got, 0);
+  assert.equal(p.frame.chunks.length, 0);
+  p.push(Buffer.alloc(10));
+  assert.equal(p.frame.got, 10);
+});

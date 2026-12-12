@@ -111,14 +111,14 @@ export default async function register(app) {
   // --- the handshake ------------------------------------------------------------------------------------------
 
   async function onUpgrade(req, socket, head) {
-    socket.on('error', () => {});
-    socket.pause(); // nothing is lost while we check the user: bytes wait in the socket
     const q = req.url.indexOf('?');
     const path = q < 0 ? req.url : req.url.slice(0, q);
     if (path !== PATH) {
       if (server.listenerCount('upgrade') <= 1) refuse(socket, 404, 'Not found'); // nobody else wants this upgrade
       return;
     }
+    socket.on('error', () => {}); // only our own sockets are touched: other upgrade listeners keep theirs untouched
+    socket.pause(); // nothing is lost while we check the user: bytes wait in the socket
     if (app.shuttingDown || stopped) return refuse(socket, 503, 'The server is shutting down');
     const v = validateUpgrade(req);
     if (!v.ok) return refuse(socket, v.status, v.reason, v.headers);

@@ -399,3 +399,43 @@ test('a frame larger than the queue is refused without dropping the connection',
   assert.equal(t.ws.send(id, 'small'), 1);
   assert.equal((await c.message()).data, 'small');
 });
+
+test('another upgrade listener on a different path gets an untouched socket', async () => {
+  let paused;
+  const listener = (req, socket) => {
+    if (req.url !== '/other-upgrade') return;
+    paused = socket.isPaused();
+    socket.end(['HTTP/1.1 200 OK', 'Content-Length: 0', 'Connection: close', '', ''].join('\r\n'));
+  };
+  t.app.server.on('upgrade', listener);
+  try {
+    const r = await rawHandshake(t.port, { path: '/other-upgrade', headers: { Origin: ORIGIN, Cookie: cookies.alice } });
+    assert.equal(r.status, 200);
+    assert.equal(paused, false);
+    r.socket.destroy();
+  } finally {
+    t.app.server.off('upgrade', listener);
+  }
+});
+
+test('many 1-byte fragments are cut off with 1009', async () => {
+  const c = await open('alice');
+  const parts = [];
+  for (let i = 0; i < 1100; i++) parts.push(encodeFrame(i === 0 ? OP.TEXT : OP.CONTINUATION, Buffer.from('a'), { mask: true, fin: false }));
+  c.raw(Buffer.concat(parts));
+  assert.equal((await c.untilClosed()).code, 1009);
+});
+
+test('a peer that stops reading and then closes does not keep the socket forever', async () => {
+  const c = await open('alice');
+  const id = await t.userId('alice');
+  const [conn] = t.ws.connections(id);
+  conn.closeTimeout = 300; // the default is 5 s
+  c.socket.pause();
+  const frame = 'f'.repeat(32 * 1024);
+  let n = 0;
+  while (conn.queuedBytes === 0 && n < 4000) { t.ws.send(id, frame); n++; }
+  assert.ok(conn.queuedBytes > 0, 'the connection is blocked behind the socket');
+  c.close(1000); // a close frame from the peer that still does not read
+  await until(() => t.ws.count === 0, 3000, 'the stuck connection to be dropped');
+});
