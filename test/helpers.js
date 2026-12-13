@@ -20,7 +20,7 @@ export const ORIGIN = 'http://localhost:1'; // SITE_URL of the test app
 export async function startApp({ settings = {}, otherModules = [] } = {}) {
   const cap = { write: () => true };
   const root = mkdtempSync(join(tmpdir(), 'nbs-ws-'));
-  for (const d of ['views', 'public', 'i18n']) cpSync(join(REPO, d), join(root, d), { recursive: true });
+  for (const d of ['views', 'public', 'i18n', 'themes']) cpSync(join(REPO, d), join(root, d), { recursive: true });
   for (const m of ['auth', 'admin']) cpSync(join(REPO, 'modules', m), join(root, 'modules', m), { recursive: true });
   cpSync(MODULE, join(root, 'modules', 'ws'), { recursive: true, filter: (src) => !/[\\/]test([\\/]|$)/.test(src) });
   for (const m of otherModules) cpSync(m.from, join(root, 'modules', m.name), { recursive: true });
