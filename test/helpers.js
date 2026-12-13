@@ -31,7 +31,7 @@ export async function startApp({ settings = {}, otherModules = [] } = {}) {
   const config = loadConfig({ root, env: { ...env, TRUST_PROXY: '1' } });
   const log = createLogger({ console: Boolean(process.env.TEST_LOG) });
   const db = await openDatabases(config, log);
-  for (const [key, value] of Object.entries(settings)) await setSetting(db, key, value);
+  for (const [key, value] of Object.entries({ 'ws.handshakes_per_minute': 100_000, ...settings })) await setSetting(db, key, value);
   const app = createApp({ config, log, db, passwordOptions: { log2N: 10 }, loginLimitOptions: { ipMax: 1000, loginFree: 1000 } });
   const modules = await loadModules(app, { dir: config.dirs.modules, coreVersion: JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version });
   assert.ok(modules.loaded.includes('ws'), `ws not loaded: ${JSON.stringify(modules.skipped)}`);

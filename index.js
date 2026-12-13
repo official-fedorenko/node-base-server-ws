@@ -8,6 +8,8 @@ import { validateUpgrade, checkOrigin, refuse, acceptResponse } from './lib/hand
 export const PATH = '/ws';
 const EVENTS = new Set(['connection', 'message', 'close']);
 const MAX_TOTAL = 10_000; // connections in all
+const WINDOW_MS = 60_000; // the handshake rate window
+const PRUNE_AT = 5000; // prune expired window entries on insert once the map is this big
 const SHUTDOWN_WAIT_MS = 2000; // how long the shutdown hook waits for the closing handshakes
 
 // Settings (table `settings`): key -> [default, min, max]
@@ -16,6 +18,8 @@ const LIMITS = {
   'ws.max_connections': [5, 1, 100], // per user
   'ws.max_queue': [4 * 1024 * 1024, 64 * 1024, 64 * 1024 * 1024], // bytes waiting behind a slow reader
   'ws.ping_interval': [30_000, 10, 3_600_000], // ms; a peer that did not answer the previous ping by the next one is dropped
+  'ws.max_per_ip': [20, 1, 100_000], // concurrent sockets per client address
+  'ws.handshakes_per_minute': [30, 1, 1_000_000], // handshake attempts per client address in a fixed 60 s window
   'ws.revalidate_interval': [60_000, 0, 86_400_000], // ms; 0 = never re-check sessions
 };
 
@@ -34,11 +38,13 @@ export default async function register(app) {
   const { router, log } = app;
   const sqlite = app.db.sqlite;
   const server = app.server;
-  const initial = await readLimits(sqlite);
+  let limits = await readLimits(sqlite); // refreshed at each handshake and each ping tick
 
   const conns = new Set();
   const byUser = new Map(); // String(userId) -> Set<Connection>
   const listeners = new Map(); // event -> Set<function>
+  const perIp = new Map(); // ip -> open sockets
+  const attempts = new Map(); // ip -> { start, count } (fixed window)
   let stopped = false;
   let drained = null; // resolves when the last connection is gone (shutdown only)
 
@@ -94,13 +100,31 @@ export default async function register(app) {
 
   function track(conn) {
     conns.add(conn);
+    if (conn.ip) perIp.set(conn.ip, (perIp.get(conn.ip) ?? 0) + 1);
     const key = String(conn.userId);
     if (!byUser.has(key)) byUser.set(key, new Set());
     byUser.get(key).add(conn);
   }
 
+  function pruneAttempts(now = Date.now()) {
+    for (const [ip, a] of attempts) if (now - a.start >= WINDOW_MS) attempts.delete(ip);
+  }
+
+  /** Counts a handshake attempt; false when the address is over its per-minute budget. */
+  function allowAttempt(ip) {
+    const now = Date.now();
+    if (attempts.size >= PRUNE_AT) pruneAttempts(now);
+    let a = attempts.get(ip);
+    if (!a || now - a.start >= WINDOW_MS) { a = { start: now, count: 0 }; attempts.set(ip, a); }
+    a.count++;
+    return a.count <= limits['ws.handshakes_per_minute'];
+  }
+
   function untrack(conn) {
-    conns.delete(conn);
+    if (conns.delete(conn) && conn.ip) {
+      const n = (perIp.get(conn.ip) ?? 1) - 1;
+      if (n <= 0) perIp.delete(conn.ip); else perIp.set(conn.ip, n);
+    }
     const key = String(conn.userId);
     const set = byUser.get(key);
     set?.delete(conn);
@@ -120,6 +144,8 @@ export default async function register(app) {
     socket.on('error', () => {}); // only our own sockets are touched: other upgrade listeners keep theirs untouched
     socket.pause(); // nothing is lost while we check the user: bytes wait in the socket
     if (app.shuttingDown || stopped) return refuse(socket, 503, 'The server is shutting down');
+    const ip = app.clientIp(req); // the core's rule (TRUST_PROXY aware)
+    if (!allowAttempt(ip)) return refuse(socket, 429, 'Too many handshake attempts', { 'Retry-After': '60' });
     const v = validateUpgrade(req);
     if (!v.ok) return refuse(socket, v.status, v.reason, v.headers);
     const origin = checkOrigin(req, app.config);
@@ -127,15 +153,17 @@ export default async function register(app) {
 
     const user = await app.getUser(req);
     if (!user) return refuse(socket, 401, 'Login required');
-    const limits = await readLimits(sqlite);
+    limits = await readLimits(sqlite);
     if (socket.destroyed) return undefined;
     if (app.shuttingDown || stopped) return refuse(socket, 503, 'The server is shutting down');
     if (conns.size >= MAX_TOTAL || userConns(user.id).size >= limits['ws.max_connections']) return refuse(socket, 429, 'Too many connections');
 
+    if ((perIp.get(ip) ?? 0) >= limits['ws.max_per_ip']) return refuse(socket, 429, 'Too many connections from this address');
+
     const conn = new Connection({
       socket,
       user: { id: user.id, login: user.login, role: user.role },
-      ip: app.clientIp(req),
+      ip,
       cookie: req.headers.cookie ?? '',
       maxMessage: limits['ws.max_message'],
       maxQueue: limits['ws.max_queue'],
@@ -169,16 +197,26 @@ export default async function register(app) {
   // --- liveness ------------------------------------------------------------------------------------------------
 
   // Every tick: a connection that did not answer the previous ping (no pong, no other frame) is dropped; the rest get a ping.
-  const pingTimer = setInterval(() => {
-    for (const c of conns) {
-      if (c.awaitingPong) { log.debug(`ws: connection ${c.id} did not answer a ping`); c.terminate(); } else c.ping();
-    }
-  }, initial['ws.ping_interval']);
-  pingTimer.unref();
+  // The interval is re-read from the settings at each tick, so a change applies from the next round; one timer is alive at a time.
+  let pingTimer = null;
+  const schedulePing = () => {
+    if (stopped) return;
+    pingTimer = setTimeout(async () => {
+      pingTimer = null;
+      for (const c of conns) {
+        if (c.awaitingPong) { log.debug(`ws: connection ${c.id} did not answer a ping`); c.terminate(); } else c.ping();
+      }
+      pruneAttempts();
+      try { limits = await readLimits(sqlite); } catch (err) { log.warn(`ws: reading settings failed: ${err?.message}`); }
+      schedulePing();
+    }, limits['ws.ping_interval']);
+    pingTimer.unref();
+  };
+  schedulePing();
 
   // A session that ended (logout, expiry) or a user who got blocked must not keep a live socket.
   let revalidating = false;
-  const revalidateMs = initial['ws.revalidate_interval'];
+  const revalidateMs = limits['ws.revalidate_interval'];
   const revalidateTimer = revalidateMs > 0 ? setInterval(async () => {
     if (revalidating) return;
     revalidating = true;
@@ -198,7 +236,8 @@ export default async function register(app) {
   // The http server does not count upgraded sockets, so they are closed here (code 1001, going away).
   app.onShutdown(async () => {
     stopped = true;
-    clearInterval(pingTimer);
+    clearTimeout(pingTimer);
+    pingTimer = null;
     clearInterval(revalidateTimer);
     if (conns.size > 0) {
       const done = new Promise((resolve) => { drained = resolve; });

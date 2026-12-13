@@ -45,10 +45,12 @@ Declare `requires` on `ws` in your manifest: modules load in dependency order, s
 | `ws.max_message` | 1048576 | largest message (all fragments together), bytes; 125 to 16 MiB. Read at each handshake |
 | `ws.max_connections` | 5 | connections per user (1 to 100); more get 429. Read at each handshake |
 | `ws.max_queue` | 4194304 | bytes that may wait behind a slow reader (64 KiB to 64 MiB). Read at each handshake |
-| `ws.ping_interval` | 30000 | ms between pings; read once at startup |
+| `ws.max_per_ip` | 20 | concurrent sockets per client address (1 to 100000); more get 429. Read at each handshake |
+| `ws.handshakes_per_minute` | 30 | handshake attempts per client address in a fixed 60 s window (1 to 1000000); more get 429 with `Retry-After: 60`. Counted before authentication |
+| `ws.ping_interval` | 30000 | ms between pings; re-read at every ping tick (a change applies from the next round) |
 | `ws.revalidate_interval` | 60000 | ms between session re-checks, `0` = never; read once at startup |
 
-Invalid values fall back to the default. There is also a fixed ceiling of 10000 connections in all.
+Invalid values fall back to the default. The client address is the core's `app.clientIp(req)`, so `TRUST_PROXY` is honored exactly as elsewhere. Counters are dropped when the last socket of an address closes and expired windows are pruned. There is also a fixed ceiling of 10000 connections in all.
 
 ## Notes and limits
 
